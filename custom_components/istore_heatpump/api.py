@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import asyncio
 import logging
 import aiohttp
 
@@ -9,6 +10,11 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.backends import default_backend
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class iStoreApiError(Exception):
+    """An iStore request failed or returned an invalid response."""
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Authentication helpers
@@ -208,49 +214,75 @@ class iStoreApi:
         self.parent_id = parent_id
         self.mdm_id = mdm_id
         self.hass = hass
+        self._auth_lock = asyncio.Lock()
 
-    async def re_authenticate(self):
+    async def re_authenticate(self, expired_token=None):
         """Re-run the full auth flow and refresh stored credentials."""
-        _LOGGER.info("iStore: re-authenticating…")
-        creds = await authenticate(self.username, self.password)
-        self.access_token = creds["access_token"]
-        self.parent_id = creds["parent_id"]
-        self.mdm_id = creds["mdm_id"]
-        _LOGGER.info("iStore: re-authentication successful")
+        async with self._auth_lock:
+            if expired_token is not None and self.access_token != expired_token:
+                return
+            _LOGGER.info("iStore: re-authenticating…")
+            creds = await authenticate(self.username, self.password)
+            self.access_token = creds["access_token"]
+            self.parent_id = creds["parent_id"]
+            self.mdm_id = creds["mdm_id"]
+            _LOGGER.info("iStore: re-authentication successful")
 
-    async def _post_form_with_reauth(self, url: str, payload, content_type: str):
-        """POST form-encoded data and retry once on 401 after re-auth."""
+    async def _post_with_reauth(
+        self, url: str, payload, content_type: str, *, json_payload=False,
+        require_data=False,
+    ):
+        """Retry once for rejected authentication or a missing read result."""
+        token = self.access_token
         headers = {
-            "Authorization": f"Bearer {self.access_token}",
+            "Authorization": f"Bearer {token}",
             "Content-Type": content_type,
         }
-
+        request_payload = {"json" if json_payload else "data": payload}
         async with aiohttp.ClientSession() as session:
-            async with session.post(url, headers=headers, data=payload) as resp:
-                if resp.status == 401:
-                    await self.re_authenticate()
+            for attempt in range(2):
+                async with session.post(url, headers=headers, **request_payload) as resp:
+                    status = resp.status
+                    body = (
+                        None if status in (401, 403)
+                        else await resp.json(content_type=None)
+                    )
+                auth_failed = status in (401, 403) or (
+                    isinstance(body, dict)
+                    and str(body.get("code")) in ("401", "403")
+                )
+                missing_data = require_data and status == 200 and (
+                    not isinstance(body, dict)
+                    or not isinstance(body.get("data"), dict)
+                )
+                if attempt == 0 and (auth_failed or missing_data):
+                    await self.re_authenticate(expired_token=token)
                     headers["Authorization"] = f"Bearer {self.access_token}"
-                    async with session.post(url, headers=headers, data=payload) as retry:
-                        return retry.status, await retry.json(content_type=None), True
+                    continue
+                if status != 200:
+                    raise iStoreApiError(f"iStore API HTTP error: {status}")
+                if not isinstance(body, dict):
+                    raise iStoreApiError("iStore API returned an invalid response")
+                if body.get("code") not in (None, 0, 200, 10000):
+                    raise iStoreApiError(
+                        f"iStore API error: code={body.get('code')}, "
+                        f"message={body.get('message', body.get('msg', 'unknown'))}"
+                    )
+                if missing_data:
+                    raise iStoreApiError("iStore API response is missing valid data")
+                return status, body, attempt == 1
 
-                return resp.status, await resp.json(content_type=None), False
+    async def _post_form_with_reauth(self, url: str, payload, content_type: str):
+        """POST a read request and retry once after re-authentication."""
+        return await self._post_with_reauth(
+            url, payload, content_type, require_data=True,
+        )
 
     async def _post_json_with_reauth(self, url: str, payload):
-        """POST JSON payload and retry once on 401 after re-auth."""
-        headers = {
-            "Authorization": f"Bearer {self.access_token}",
-            "Content-Type": "application/json",
-        }
-
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, headers=headers, json=payload) as resp:
-                if resp.status == 401:
-                    await self.re_authenticate()
-                    headers["Authorization"] = f"Bearer {self.access_token}"
-                    async with session.post(url, headers=headers, json=payload) as retry:
-                        return retry.status, await retry.json(content_type=None), True
-
-                return resp.status, await resp.json(content_type=None), False
+        """POST JSON and retry once only when authentication is rejected."""
+        return await self._post_with_reauth(
+            url, payload, "application/json", json_payload=True,
+        )
 
     # -------------------------------------------------------------------------
     # Asset hierarchy (used during config validation)
@@ -269,7 +301,7 @@ class iStoreApi:
             url, payload, "application/x-www-form-urlencoded"
         )
         if retried:
-            _LOGGER.warning("iStore 401 on architecture — re-authenticated")
+            _LOGGER.info("iStore architecture request retried after re-authentication")
         if status != 200:
             raise Exception(f"iStore hierarchy API failed: {status}")
         _LOGGER.debug("ARCHITECTURE RESPONSE: %s", body)
@@ -295,7 +327,7 @@ class iStoreApi:
             url, payload, "application/x-www-form-urlencoded"
         )
         if retried:
-            _LOGGER.warning("iStore 401 on attributes — re-authenticated")
+            _LOGGER.info("iStore attributes request retried after re-authentication")
         if status != 200:
             raise Exception(f"iStore attributes API failed: {status}")
         _LOGGER.debug("ATTRIBUTES RESPONSE: %s", body)
@@ -339,10 +371,9 @@ class iStoreApi:
             url, payload, "application/x-www-form-urlencoded; charset=UTF-8"
         )
         if retried:
-            _LOGGER.warning("iStore 401 on measurements — re-authenticated")
+            _LOGGER.info("iStore measurements request retried after re-authentication")
         if status != 200:
-            _LOGGER.error("iStore measurement API returned %s", status)
-            return None
+            raise iStoreApiError(f"iStore measurement API returned {status}")
         _LOGGER.debug("MEASUREMENTS RESPONSE: %s", body)
         return body
 
@@ -369,7 +400,7 @@ class iStoreApi:
         ]
         status, body, retried = await self._post_json_with_reauth(url, payload)
         if retried:
-            _LOGGER.warning("iStore 401 on control — re-authenticated")
+            _LOGGER.info("iStore control request retried after re-authentication")
         if status != 200:
             _LOGGER.error("iStore control API returned %s", status)
         return body
@@ -385,7 +416,7 @@ class iStoreApi:
 
         status, body, retried = await self._post_json_with_reauth(url, payload)
         if retried:
-            _LOGGER.warning("iStore 401 on update asset name — re-authenticated")
+            _LOGGER.info("iStore name update request retried after re-authentication")
         _LOGGER.debug("UPDATE NAME RESPONSE: %s", body)
         if status != 200:
             raise Exception(f"Failed to update asset name: {status}")
@@ -411,7 +442,7 @@ class iStoreApi:
             
         status, body, retried = await self._post_json_with_reauth(url, payload)
         if retried:
-            _LOGGER.warning("iStore 401 on set points — re-authenticated")
+            _LOGGER.info("iStore set points request retried after re-authentication")
         _LOGGER.debug("SET POINTS RESPONSE: %s", body)
         if status != 200:
             _LOGGER.error("Failed to set points: status=%s body=%s", status, body)

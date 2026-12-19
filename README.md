@@ -60,7 +60,17 @@ Settings → Devices & Services → Add Integration → “iStore Heat Pump”
 
 ## Configuration
 
-The integration requires 3 inputs:
+Enter your iStore / Univers EMS username and password when adding the integration.
+The integration discovers the access token and device IDs automatically.
+It uses the saved credentials to log in again when the session expires, then
+retries the request once. Read responses without valid data also trigger one
+re-login attempt, since the server can return session errors with HTTP 200.
+If recovery fails, entities become unavailable and polling tries again every
+30 seconds.
+
+### Legacy manual token setup
+
+Older versions required these 3 inputs:
 
 | Field        | Description                                          |
 | ------------ | ---------------------------------------------------- |
@@ -125,7 +135,7 @@ To acquire the above parameters, please follow the following steps:
 
 - Since this is using iStore API to control the hot water system, it will take up to 15 seconds for any changes (eg. On/Off, change temperature, Booster etc.)
 - Sensor data are updated every 30 seconds
-- It use the same access token, so make sure you do not "logout" the web page where you acquire the access token. However, you can safely just close the browser or web page without logging out. The access token will not expire as long as you dont actively logout the session that you originally acquire the access token.
+- Authentication is renewed automatically using the configured username and password; you do not need to keep a browser session open.
 
 ---
 
@@ -133,3 +143,10 @@ To acquire the above parameters, please follow the following steps:
 
 This is a community-built integration and is not affiliated with iStore.
 Use at your own risk.
+
+## Tests
+
+With `aiohttp` and `cryptography` installed, run the authentication recovery
+regression tests with `python -m unittest discover -s tests -v`.
+The coordinator tests stub Home Assistant's import boundary; they do not
+require a running Home Assistant instance.

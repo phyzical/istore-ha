@@ -1,6 +1,6 @@
 from datetime import timedelta
 import logging
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -19,7 +19,8 @@ class iStoreCoordinator(DataUpdateCoordinator):
         """Fetch latest data from iStore API."""
         try:
             data = await self.api.get_measurements()
-            return data["data"]  # the dict keyed by mdm_id
         except Exception as e:
-            _LOGGER.error("iStore update failed: %s", e)
-            raise
+            raise UpdateFailed(f"iStore update failed: {e}") from e
+        if not isinstance(data, dict) or not isinstance(data.get("data"), dict):
+            raise UpdateFailed("iStore measurement response is missing valid data")
+        return data["data"]  # the dict keyed by mdm_id
